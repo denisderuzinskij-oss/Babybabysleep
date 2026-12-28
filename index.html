@@ -391,7 +391,7 @@
   }
   .invite-code {
     font-family: ui-monospace, "SF Mono", Menlo, monospace;
-    font-size: 22px; font-weight: 700; letter-spacing: 4px;
+    font-size: 15px; font-weight: 700; letter-spacing: 1px; overflow-wrap:anywhere;
     color: var(--button); flex: 1; min-width: 100px;
   }
   .invite-actions { display: flex; gap: 6px; flex-shrink: 0; }
@@ -415,6 +415,12 @@
 </style>
 </head>
 <body>
+<dialog id="adminPanel" style="border:none;border-radius:18px;width:min(90vw,520px);max-height:85dvh;overflow:auto;background:var(--bg,#fff);color:var(--text,#162631)">
+<form method="dialog"><button class="secondary-button">← Назад</button></form>
+<h2>Статистика приложения</h2>
+<select aria-label="Период" id="adminPeriod"><option value="7">7 дней</option><option value="30">30 дней</option><option value="90">90 дней</option><option value="all">Всё время</option></select>
+<button class="secondary-button" id="adminRefresh">Обновить</button>
+<div id="adminResult" aria-live="polite"></div></dialog>
 
 <div class="setup-screen hidden" id="setupView">
   <div class="setup-title">👨‍👩‍👧 Семейный доступ</div>
@@ -426,7 +432,7 @@
     <div class="or-divider">или</div>
     <div class="field" style="margin-bottom: 10px;">
       <label for="joinCodeInput">Код приглашения</label>
-      <input type="text" id="joinCodeInput" class="code-input" placeholder="ABC123" maxlength="6" autocomplete="off" />
+      <input type="text" id="joinCodeInput" class="code-input" placeholder="Код из 16 символов" maxlength="16" autocomplete="off" />
     </div>
     <button class="secondary-button" id="joinFamilyBtn">Присоединиться к семье</button>
   </div>
@@ -452,6 +458,7 @@
           <line x1="18" y1="20" x2="18" y2="10"/>
         </svg>
       </button>
+      <button class="icon-btn" style="display:none" id="adminOpen" aria-label="Статистика приложения">📊</button>
       <button class="icon-btn" id="settingsBtn" aria-label="Показатели" title="Показатели">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
           <line x1="3" y1="7" x2="21" y2="7"/>
@@ -956,7 +963,7 @@
 </div>
 
 <script>
-const APP_VERSION = "6.3.4";
+const APP_VERSION = "6.5.1";
 const BOT_USERNAME = "Ivanregimebot";
 const MINIAPP_SHORT_NAME = "Babybabysleep";
 
@@ -1006,8 +1013,8 @@ const VACCINATION_SCHEDULE = [
 
 const tg = window.Telegram?.WebApp;
 if (tg) { tg.ready(); tg.expand(); }
-const tgUser = tg?.initDataUnsafe?.user || null;
-const supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+let tgUser = null, sessionUserId = null;
+const supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {auth:{persistSession:false, detectSessionInUrl:false}});
 
 // ELEMENTS
 const setupView = document.getElementById("setupView");
@@ -1254,12 +1261,6 @@ async function safeCall(fn, fallback) {
 }
 function hapticSuccess() { tg?.HapticFeedback?.notificationOccurred("success"); }
 function hapticLight() { tg?.HapticFeedback?.impactOccurred("light"); }
-function generateInviteCode() {
-  const a = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  let c = "";
-  for (let i = 0; i < 6; i++) c += a[Math.floor(Math.random() * a.length)];
-  return c;
-}
 async function fetchAllPages(table, columns, applyFilters, orderColumn, ascending) {
   const pageSize = 1000;
   const all = [];
@@ -1669,85 +1670,35 @@ function showSetupScreen(opts = {}) {
 }
 function showAppScreen() { setupView.classList.add("hidden"); appRoot.classList.remove("hidden"); }
 
-async function bootstrapFamily() {
-  if (!tgUser || !tgUser.id) {
-    setupView.classList.remove("hidden");
-    setupSubtitle.textContent = "Откройте приложение через Telegram.";
-    createFamilyBtn.disabled = true; joinFamilyBtn.disabled = true; joinCodeInput.disabled = true;
-    versionLabelSetup.textContent = `Режим дня · ${APP_VERSION}`;
-    return;
-  }
-  const startParam = String(tg?.initDataUnsafe?.start_param || "").toUpperCase();
-  const INVITE_RE = /^[A-Z0-9]{6}$/;
-  const incomingCode = INVITE_RE.test(startParam) ? startParam : null;
-  const { data: member, error: me } = await supabaseClient.from(MEMBERS_TABLE).select("family_id").eq("telegram_id", tgUser.id).maybeSingle();
-  if (me) throw me;
-  if (member) {
-    familyId = member.family_id;
+let membership = {};
+async function bootstrapFamily(){
+  familyId=membership.family_id||null;
+  if(familyId){await loadFamilyInfo();showAppScreen();return}
+  const code=String(tg?.initDataUnsafe?.start_param||"").toUpperCase();
+  showSetupScreen({prefillCode:/^[A-F0-9]{16}$/.test(code)?code:""});
+}
+async function changeFamily(action,code=""){
+  await authenticate(action,code);
+  familyId=membership.family_id||null;
+  if(action!=="leave"){
+    if(!familyId)throw Error("Не удалось подтвердить семью");
     await loadFamilyInfo();
-    showAppScreen();
-    return;
   }
-  if (incomingCode) {
-    try { await joinFamily(incomingCode); showAppScreen(); return; }
-    catch (e) {
-      console.error(e);
-      showSetupScreen({ hasFamilies: true, prefillCode: incomingCode,
-        subtitle: "Не удалось присоединиться по ссылке: " + (e.message || "?") + ". Проверьте код или создайте семью." });
-      return;
-    }
-  }
-  const { count, error: ce } = await supabaseClient.from(FAMILIES_TABLE).select("*", { count: "exact", head: true });
-  if (ce) throw ce;
-  if (!count || count === 0) {
-    await createFamilyInternal("Наша семья", { attachOrphans: true });
-    showAppScreen(); return;
-  }
-  showSetupScreen({ hasFamilies: true });
 }
-
-async function createFamilyInternal(name, { attachOrphans }) {
-  let code = generateInviteCode();
-  for (let i = 0; i < 5; i++) {
-    const { data, error } = await supabaseClient.from(FAMILIES_TABLE).insert({ name, invite_code: code }).select().single();
-    if (!error) { familyId = data.id; familyInfo = data; break; }
-    if (error.code === "23505") { code = generateInviteCode(); continue; }
-    throw error;
-  }
-  if (!familyId) throw new Error("Не удалось сгенерировать код.");
-  if (attachOrphans) {
-    await supabaseClient.from(CHILDREN_TABLE).update({ family_id: familyId }).is("family_id", null);
-    await supabaseClient.from(TABLE).update({ family_id: familyId }).is("family_id", null);
-    await supabaseClient.from(EVENTS_TABLE).update({ family_id: familyId }).is("family_id", null);
-    await supabaseClient.from(PHOTOS_TABLE).update({ family_id: familyId }).is("family_id", null);
-    await supabaseClient.from(MEASUREMENTS_TABLE).update({ family_id: familyId }).is("family_id", null);
-    await supabaseClient.from(VISITS_TABLE).update({ family_id: familyId }).is("family_id", null);
-    await supabaseClient.from(VACCINATIONS_TABLE).update({ family_id: familyId }).is("family_id", null);
-  }
-  const dn = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || tgUser.username || "Родитель";
-  const { error: merr } = await supabaseClient.from(MEMBERS_TABLE).insert({ family_id: familyId, telegram_id: tgUser.id, display_name: dn, role: "owner" });
-  if (merr) throw merr;
+async function createFamilyInternal(){await changeFamily("create")}
+async function joinFamily(code){
+  const n=String(code||"").trim().toUpperCase();
+  if(!/^[A-F0-9]{16}$/.test(n))throw Error("Нужен новый код из 16 символов");
+  await changeFamily("join",n);
 }
-
-async function joinFamily(code) {
-  const n = String(code || "").trim().toUpperCase();
-  if (n.length !== 6) throw new Error("Код должен содержать 6 символов.");
-  const { data: family, error } = await supabaseClient.from(FAMILIES_TABLE).select("*").eq("invite_code", n).maybeSingle();
-  if (error) throw error;
-  if (!family) throw new Error("семья с таким кодом не найдена");
-  const dn = [tgUser.first_name, tgUser.last_name].filter(Boolean).join(" ") || tgUser.username || "Родитель";
-  const { error: je } = await supabaseClient.from(MEMBERS_TABLE).insert({ family_id: family.id, telegram_id: tgUser.id, display_name: dn, role: "member" });
-  if (je) {
-    if (je.code === "23505") throw new Error("вы уже входите в семью");
-    throw je;
-  }
-  familyId = family.id; familyInfo = family;
-}
-
 async function loadFamilyInfo() {
-  const { data, error } = await supabaseClient.from(FAMILIES_TABLE).select("id,name,invite_code").eq("id", familyId).single();
+  const { data, error } = await supabaseClient.from(FAMILIES_TABLE).select("id,name").eq("id", familyId).single();
   if (error) throw error;
-  familyInfo = data;
+  familyInfo = {...data,invite_code:membership.invite};
+  const owner=membership.role==="owner";
+  familyNameInput.readOnly=!owner;
+  for(const el of [inviteCodeText,copyInviteBtn,shareInviteBtn]) el.style.display=owner?"":"none";
+  leaveFamilyBtn.style.display=owner?"none":"";
 }
 async function loadFamilyMembers() {
   const { data, error } = await supabaseClient.from(MEMBERS_TABLE).select("id,telegram_id,display_name,role,joined_at").eq("family_id", familyId).order("joined_at", { ascending: true });
@@ -1759,8 +1710,7 @@ async function leaveFamily() {
   if (!confirm("Выйти из семьи? Вы потеряете доступ к её данным.")) return;
   hideError();
   try {
-    const { error } = await supabaseClient.from(MEMBERS_TABLE).delete().eq("telegram_id", tgUser.id);
-    if (error) throw error;
+    await changeFamily("leave");
     location.reload();
   } catch (e) { console.error(e); showError(e.message || "Не удалось."); }
 }
@@ -3380,7 +3330,17 @@ async function loadPhotos() {
   if (!activeChildId) { galleryPhotos = []; renderPhotos([]); return; }
   const { data, error } = await supabaseClient.from(PHOTOS_TABLE).select("id,month_number,storage_path,photo_url,created_at").eq("child_id", activeChildId).order("month_number", { ascending: true }).order("created_at", { ascending: true });
   if (error) throw error;
-  galleryPhotos = data || [];
+  const photos=data||[];
+  for(let i=0;i<photos.length;i+=50){
+    const batch=photos.slice(i,i+50);
+    const {data:links,error:err}=await supabaseClient.storage.from(PHOTOS_BUCKET).createSignedUrls(batch.map(p=>p.storage_path),900);
+    if(err)throw err;
+    for(const photo of batch){
+      photo.photo_url=links.find(l=>l.path===photo.storage_path)?.signedUrl;
+      if(!photo.photo_url)throw Error("Файл недоступен. Откройте галерею повторно.");
+    }
+  }
+  galleryPhotos = photos;
   renderPhotos(galleryPhotos);
 }
 
@@ -3449,15 +3409,14 @@ async function uploadPhoto() {
   if (!file.type.startsWith("image/")) { alert("Только изображения."); return; }
   uploadPhotoBtn.disabled = true; photoHint.style.display = "block"; photoHint.textContent = "Загрузка...";
   try {
-    const ext = (file.name.split(".").pop() || "jpg").toLowerCase().replace(/[^a-z0-9]/gi, "") || "jpg";
-    const path = `child-${activeChildId}/month-${mn}-${Date.now()}-${Math.random().toString(36).slice(2,8)}.${ext}`;
+    const ext=({"image/jpeg":"jpg","image/png":"png","image/webp":"webp","image/heic":"heic"})[file.type];
+    if(!ext||file.size>10485760)throw Error("Нужен JPEG, PNG, WebP или HEIC до 10 МБ.");
+    const path=familyId+"/"+activeChildId+"/"+crypto.randomUUID()+"."+ext;
     const { error: ue } = await supabaseClient.storage.from(PHOTOS_BUCKET).upload(path, file);
     if (ue) throw ue;
-    const { data: urlData } = supabaseClient.storage.from(PHOTOS_BUCKET).getPublicUrl(path);
-    const photoUrl = urlData?.publicUrl;
-    if (!photoUrl) throw new Error("Не удалось получить ссылку.");
+    const photoUrl="";
     const { error: ie } = await supabaseClient.from(PHOTOS_TABLE).insert({ month_number: mn, storage_path: path, photo_url: photoUrl, child_id: activeChildId, family_id: familyId });
-    if (ie) throw ie;
+    if (ie) {await supabaseClient.storage.from(PHOTOS_BUCKET).remove([path]);throw ie;}
     photoMonthInput.value = ""; photoFileInput.value = "";
     photoHint.textContent = `${getMonthTitle(mn)}: фото добавлено.`;
     hapticSuccess();
@@ -3693,7 +3652,7 @@ familyNameInput.addEventListener("keydown", e => { if (e.key === "Enter") { e.pr
 createFamilyBtn.addEventListener("click", async () => {
   createFamilyBtn.disabled = true;
   try {
-    await createFamilyInternal("Наша семья", { attachOrphans: false });
+    await createFamilyInternal("Наша семья");
     showAppScreen();
     await loadChildren();
     await refreshAll();
@@ -3734,8 +3693,79 @@ statsSingleDate.value = todayV;
 statsFromDate.value = yestV;
 statsToDate.value = todayV;
 
+const panel = document.getElementById('adminPanel');
+const openStats = document.getElementById('adminOpen');
+const periodSelect = document.getElementById('adminPeriod');
+const resultBox = document.getElementById('adminResult');
+let adminChart, requestNumber=0;
+async function apiPost(path,params={}) {
+  const response=await fetch('/api/'+path,{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({...params,initData:tg.initData})});
+  if (!response.ok) throw Error(String(response.status));
+  return response.json();
+}
+async function authenticate(action="login",code=""){
+  try {
+    if (!tg?.initData) throw Error('Telegram');
+    const auth=await apiPost('auth',{action,code});
+    if (!auth.access_token || !auth.refresh_token || !auth.user?.telegram_id) throw Error('Session');
+    const {data,error}=await supabaseClient.auth.setSession({access_token:auth.access_token,refresh_token:auth.refresh_token});
+    if(error || !data?.session || data.user?.id!==auth.user.id) throw Error('Session');
+    membership=auth.membership||{};
+    sessionUserId=data.user.id;
+    tgUser={...auth.user,id:auth.user.telegram_id};
+    if(auth.is_admin===true) openStats.style.display='';
+  } catch {
+    if(action!=="login") throw Error("Проверьте код или заново откройте приложение в Telegram.");
+    const message=document.createElement('p');
+    message.style.cssText='padding:32px;text-align:center';
+    message.textContent='Не удалось подтвердить вход. Закройте приложение и откройте его заново в Telegram.';
+    document.body.replaceChildren(message);
+    throw Error('Вход не выполнен');
+  }
+}
+async function showAdminStats(){
+  const current=++requestNumber;
+  adminChart?.destroy(); adminChart=null;
+  resultBox.textContent='Загрузка…';
+  try {
+    const d=await apiPost('admin-stats',{period:periodSelect.value});
+    if(current!==requestNumber) return;
+    resultBox.replaceChildren();
+    function line(text,tag='p'){
+      const el=document.createElement(tag); el.textContent=text; resultBox.append(el); return el;
+    }
+    if(!d.total) return line('За этот период посещений нет.');
+    const peak=d.days.reduce((a,b)=>a.n>=b.n?a:b);
+    line('Пользователей — '+d.users+' · Семей — '+d.families);
+    line('Посещений — '+d.total+' · В день — '+(d.total/d.days.length).toFixed(1));
+    line('Пик — '+peak.date+' · '+peak.n+' посещений');
+    line('Активность по дням · МСК','h3');
+    if(typeof Chart!=='undefined'){
+      const box=line('','div'); box.style.cssText='position:relative;height:190px';
+      const canvas=document.createElement('canvas'); box.append(canvas);
+      adminChart=new Chart(canvas,{type:'bar',data:{labels:d.days.map(x=>x.date),datasets:[{data:d.days.map(x=>x.n),backgroundColor:'#2481cc'}]},
+        options:{maintainAspectRatio:false,plugins:{legend:{display:false}},scales:{y:{beginAtZero:true,ticks:{precision:0}}}}});
+    } else d.days.forEach(x=>line(x.date+' · '+x.n));
+    const stamp=x=>new Date(x).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'});
+    line('Топ пользователей','h3');
+    d.top.forEach(x=>line(x.name+' · '+x.family+' · '+x.n+' · '+stamp(x.at)));
+    line('По семьям','h3');
+    d.groups.forEach(x=>line(x.family+' · Участников — '+x.size+' · Посещений — '+x.n));
+    line('Последние посещения','h3');
+    d.recent.forEach(x=>line(x.name+' · '+x.family+' · '+stamp(x.at)+' · v'+(x.version||'—')));
+  } catch(e){
+    if(current===requestNumber) resultBox.textContent=e.message==='401'?'Закройте и снова откройте приложение в Telegram.':e.message==='403'?'Доступ закрыт.':'Не удалось загрузить статистику.';
+  }
+}
+openStats.onclick=()=>{panel.showModal();showAdminStats()};
+panel.onclose=()=>{requestNumber++;adminChart?.destroy();adminChart=null;resultBox.replaceChildren()};
+periodSelect.onchange=showAdminStats;
+document.getElementById('adminRefresh').onclick=showAdminStats;
+
 (async function bootstrap() {
   try {
+    await authenticate();
     await bootstrapFamily();
     if (familyId) {
       await loadChildren();

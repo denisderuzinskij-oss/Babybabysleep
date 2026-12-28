@@ -1,11 +1,11 @@
 export async function onRequestPost({ request, env }) {
   try {
-    const { initData } = await request.json();
-    if (!initData) return json({ error: "Missing initData" }, 400);
-    if (!env.BOT_TOKEN) return json({ error: "Server misconfigured" }, 500);
+    const { initData, action="login", code="" } = await request.json().catch(() => ({})) || {};
+    if (typeof initData !== "string" || !initData) return json({ error: "Missing initData" }, 400);
+    if (!env.BOT_TOKEN || !env.AUTH_PASSWORD_SECRET || !env.SUPABASE_URL || !env.SUPABASE_ANON_KEY || !env.SUPABASE_SECRET_KEY) return json({ error: "Server misconfigured" }, 500);
 
     const tgUser = await validateInitData(initData, env.BOT_TOKEN);
-    if (!tgUser) return json({ error: "Invalid initData" }, 401);
+    if (!Number.isSafeInteger(tgUser?.id) || tgUser.id <= 0) return json({ error: "Invalid initData" }, 401);
 
     const telegramId = tgUser.id;
     const email = `tg${telegramId}@telegram.local`;
@@ -14,33 +14,45 @@ export async function onRequestPost({ request, env }) {
     let session = await signIn(env, email, password);
     if (!session) {
       const created = await createUser(env, email, password, tgUser);
-      if (!created.ok) return json({ error: "create failed: " + created.error }, 500);
+      if (!created.ok) return json({ error: "Account unavailable" }, 500);
       session = await signIn(env, email, password);
       if (!session) return json({ error: "signin after create failed" }, 500);
     }
 
-    await linkFamilyMember(env, telegramId, session.user.id);
+    if (!["login","create","join","leave"].includes(action)) return json({},400);
+    if (action==="join" && (typeof code!=="string" || !/^[A-F0-9]{16}$/.test(code))) return json({},400);
+    const key=env.SUPABASE_SECRET_KEY;
+    const response=await fetch(env.SUPABASE_URL+"/rest/v1/rpc/baby_access",{
+      method:"POST",headers:{"Content-Type":"application/json",apikey:key},
+      body:JSON.stringify({p_tg:telegramId,p_uid:session.user.id,p_action:action,p_code:action==="join"?code:"",
+        p_name:[tgUser.first_name,tgUser.last_name].filter(Boolean).join(" ")||tgUser.username||"Родитель"})
+    });
+    if(!response.ok) return json({},action==="login"?503:409);
+    const membership=await response.json();
 
     return json({
+      membership,
+      is_admin: isAdmin(env, telegramId),
       access_token: session.access_token,
       refresh_token: session.refresh_token,
       expires_at: session.expires_at,
-      user: { id: session.user.id, telegram_id: telegramId }
+      user: { id: session.user.id, telegram_id: telegramId, first_name: tgUser.first_name, last_name: tgUser.last_name, username: tgUser.username }
     });
   } catch (e) {
-    return json({ error: e.message || "Unexpected error" }, 500);
+    return json({ error: "Authentication unavailable" }, 500);
   }
 }
 
-function json(obj, status = 200) {
+export function json(obj, status = 200) {
   return new Response(JSON.stringify(obj), {
     status,
-    headers: { "Content-Type": "application/json" }
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" }
   });
 }
 
-async function validateInitData(initData, botToken) {
+export async function validateInitData(initData, botToken) {
   const params = new URLSearchParams(initData);
+  if (new Set(params.keys()).size !== [...params.keys()].length) return null;
   const hash = params.get("hash");
   if (!hash) return null;
   params.delete("hash");
@@ -73,7 +85,7 @@ async function validateInitData(initData, botToken) {
   if (diff !== 0) return null;
 
   const authDate = Number(params.get("auth_date"));
-  if (!Number.isFinite(authDate)) return null;
+  if (!Number.isSafeInteger(authDate) || authDate > Date.now()/1000 + 60) return null;
   if (Date.now() / 1000 - authDate > 3600) return null;
 
   try {
@@ -103,7 +115,10 @@ async function signIn(env, email, password) {
     },
     body: JSON.stringify({ email, password })
   });
-  if (!res.ok) return null;
+  if (!res.ok) {
+    if (res.status === 400 && (await res.json()).error_code === "invalid_credentials") return null;
+    throw new Error("Sign-in failed");
+  }
   const data = await res.json();
   return data.access_token ? data : null;
 }
@@ -113,8 +128,7 @@ async function createUser(env, email, password, tgUser) {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
-      "apikey": env.SUPABASE_SERVICE_ROLE_KEY,
-      "Authorization": `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`
+      "apikey": env.SUPABASE_SECRET_KEY
     },
     body: JSON.stringify({
       email,
@@ -132,19 +146,7 @@ async function createUser(env, email, password, tgUser) {
   return { ok: true };
 }
 
-async function linkFamilyMember(env, telegramId, userId) {
-  const res = await fetch(
-    `${env.SUPABASE_URL}/rest/v1/family_members?telegram_id=eq.${telegramId}&user_id=is.null`,
-    {
-      method: "PATCH",
-      headers: {
-        "Content-Type": "application/json",
-        "apikey": env.SUPABASE_SERVICE_ROLE_KEY,
-        "Authorization": `Bearer ${env.SUPABASE_SERVICE_ROLE_KEY}`,
-        "Prefer": "return=minimal"
-      },
-      body: JSON.stringify({ user_id: userId })
-    }
-  );
-  if (!res.ok) console.warn("linkFamilyMember:", res.status, await res.text());
+export function isAdmin(env, id) {
+  return Number.isSafeInteger(id) && id > 0 &&
+    (env.SUPER_ADMIN_TELEGRAM_IDS || "").split(",").some(item => item.trim() === String(id));
 }
